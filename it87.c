@@ -106,6 +106,8 @@
 
 #define DRVNAME "it87"
 
+#define IT87_ACPI_LOCK_TIMEOUT	1000	/* milliseconds */
+
 enum chips { it87, it8712, it8716, it8718, it8720, it8721, it8728, it8732,
     it8736, it8738, it8771, it8772, it8781, it8782, it8783, it8785,
     it8786, it8790, it8792, it8603, it8606, it8607, it8613, it8620,
@@ -113,6 +115,9 @@ enum chips { it87, it8712, it8716, it8718, it8720, it8721, it8728, it8732,
     it87952, it8696, it8698 };
 
 static struct platform_device *it87_pdev[2];
+
+/* Manual override for ACPI resource conflicts and missing firmware mutexes. */
+static bool ignore_resource_conflict;
 
 #define GIGABYTE_SMI_PORT        0xB2
 #define GIGABYTE_SMI_CMD_SIV_ID  0xB364
@@ -207,14 +212,313 @@ static inline void superio_select(int ioreg, int ldn)
 	outb(ldn, ioreg + 1);
 }
 
-static inline int superio_enter(int ioreg, bool noentry)
+#ifdef CONFIG_ACPI
+/*
+ * Gigabyte AML may use several independent mutexes for the same Super I/O
+ * configuration ports. These paths describe firmware interfaces, not
+ * motherboard models. The DSDT MUT0 uses the SP1O configuration base;
+ * GSWApp SIOK/DBS3 and the GAWD watchdog use the 0x2e configuration pair.
+ */
+#define IT87_MAX_SIO_MUTEXES	8
+
+struct it87_sio_mutex {
+	acpi_handle handle;
+	const char *name;
+};
+
+static struct it87_sio_mutex it87_sio_mutexes[2][IT87_MAX_SIO_MUTEXES];
+static unsigned int it87_sio_mutex_count[2];
+static bool it87_acpi_sio_enabled;
+
+static void it87_acpi_sio_release(unsigned int slot, unsigned int count)
 {
+	struct it87_sio_mutex *locks = it87_sio_mutexes[slot];
+	acpi_status status;
+
+	while (count) {
+		count--;
+		status = acpi_release_mutex(locks[count].handle, NULL);
+		if (ACPI_FAILURE(status))
+			pr_warn_ratelimited("ACPI SIO mutex %s release failed: %s\n",
+					    locks[count].name,
+					    acpi_format_exception(status));
+	}
+}
+
+static bool it87_acpi_sio_managed(void)
+{
+	return it87_acpi_sio_enabled;
+}
+
+static int it87_acpi_sio_lock(int ioreg)
+{
+	unsigned int slot = ioreg == REG_4E;
+	struct it87_sio_mutex *locks = it87_sio_mutexes[slot];
+	unsigned int i;
+	acpi_status status;
+
 	/*
-	 * Try to reserve ioreg and ioreg + 1 for exclusive access.
+	 * An unused configuration pair needs no AML mutex. Refuse a
+	 * firmware-owned pair with no known mutex unless explicitly overridden.
 	 */
+	if (it87_acpi_sio_enabled && !it87_sio_mutex_count[slot] &&
+	    acpi_check_address_range(ACPI_ADR_SPACE_SYSTEM_IO, ioreg, 2, false)) {
+		if (!ignore_resource_conflict) {
+			pr_err_ratelimited("ACPI Super I/O conflict at 0x%x without a firmware mutex\n",
+					   ioreg);
+			return -EACCES;
+		}
+		pr_warn_ratelimited("Ignoring ACPI Super I/O conflict at 0x%x without a firmware mutex at user request\n",
+				    ioreg);
+	}
+
+	for (i = 0; i < it87_sio_mutex_count[slot]; i++) {
+		status = acpi_acquire_mutex(locks[i].handle, NULL,
+					    IT87_ACPI_LOCK_TIMEOUT);
+		if (ACPI_FAILURE(status)) {
+			pr_warn_ratelimited("ACPI SIO mutex %s acquisition failed: %s\n",
+					    locks[i].name,
+					    acpi_format_exception(status));
+			it87_acpi_sio_release(slot, i);
+			return status == AE_TIME ? -ETIMEDOUT : -EIO;
+		}
+	}
+
+	return 0;
+}
+
+static void it87_acpi_sio_unlock(int ioreg)
+{
+	unsigned int slot = ioreg == REG_4E;
+
+	it87_acpi_sio_release(slot, it87_sio_mutex_count[slot]);
+}
+
+/* An explicit override allows discovery to continue with the remaining locks. */
+static int __init it87_acpi_sio_discovery_error(void)
+{
+	if (!ignore_resource_conflict)
+		return -ENODEV;
+
+	pr_warn("Ignoring unavailable ACPI Super I/O synchronization at user request\n");
+	return 0;
+}
+
+static bool __init it87_acpi_has_object(acpi_handle parent, acpi_string name,
+				       acpi_object_type type)
+{
+	acpi_handle handle;
+	acpi_object_type actual;
+
+	return ACPI_SUCCESS(acpi_get_handle(parent, name, &handle)) &&
+	       ACPI_SUCCESS(acpi_get_type(handle, &actual)) && actual == type;
+}
+
+static int __init it87_acpi_add_sio_mutex(int ioreg, acpi_handle parent,
+					acpi_string name, const char *label)
+{
+	unsigned int slot = ioreg == REG_4E;
+	struct it87_sio_mutex *locks = it87_sio_mutexes[slot];
+	unsigned int *count = &it87_sio_mutex_count[slot];
+	acpi_handle handle;
+	acpi_object_type type;
+	unsigned int i;
+
+	if (ACPI_FAILURE(acpi_get_handle(parent, name, &handle)) ||
+	    ACPI_FAILURE(acpi_get_type(handle, &type)) ||
+	    type != ACPI_TYPE_MUTEX) {
+		pr_err("Required ACPI Super I/O mutex %s unavailable\n", label);
+		return it87_acpi_sio_discovery_error();
+	}
+
+	for (i = 0; i < *count; i++)
+		if (locks[i].handle == handle)
+			return 0;
+
+	if (WARN_ON(*count >= IT87_MAX_SIO_MUTEXES))
+		return -ENOSPC;
+
+	locks[*count].handle = handle;
+	locks[*count].name = label;
+	(*count)++;
+
+	pr_info("Using ACPI Super I/O mutex %s for 0x%x\n", label, ioreg);
+
+	return 0;
+}
+
+/* Return zero for absent interfaces or explicitly overridden discovery errors. */
+static int __init it87_acpi_sio_interface(acpi_string path, acpi_handle *scope,
+					 acpi_string enter, acpi_string exit,
+					 acpi_string region)
+{
+	acpi_string names[] = { enter, exit, region };
+	acpi_object_type types[] = {
+		ACPI_TYPE_METHOD, ACPI_TYPE_METHOD, ACPI_TYPE_REGION
+	};
+	acpi_handle handle;
+	acpi_object_type type;
+	acpi_status status;
+	unsigned int i, found = 0;
+
+	status = acpi_get_handle(NULL, path, scope);
+	if (status == AE_NOT_FOUND)
+		return 0;
+	if (ACPI_FAILURE(status))
+		goto invalid;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		status = acpi_get_handle(*scope, names[i], &handle);
+		if (status == AE_NOT_FOUND)
+			continue;
+		if (ACPI_FAILURE(status) ||
+		    ACPI_FAILURE(acpi_get_type(handle, &type)) ||
+		    type != types[i])
+			goto invalid;
+		found++;
+	}
+
+	if (!found)
+		return 0;
+	if (found == ARRAY_SIZE(names))
+		return 1;
+
+invalid:
+	pr_err("Incomplete ACPI Super I/O interface %s (%s/%s/%s)\n",
+	       path, enter, exit, region);
+	return it87_acpi_sio_discovery_error();
+}
+
+static int __init it87_acpi_sio_init(bool gigabyte)
+{
+	static const struct {
+		acpi_string scope;
+		const char *label;
+	} dsdt_sio[] = {
+		{ "\\_SB.PCI0.SBRG.SIO1", "\\_SB.PCI0.SBRG.SIO1.MUT0" },
+		{ "\\_SB.PCI0.LPCB.SIO1", "\\_SB.PCI0.LPCB.SIO1.MUT0" },
+		{ "\\_SB.PCI0.LPC0.SIO1", "\\_SB.PCI0.LPC0.SIO1.MUT0" },
+		{ "\\_SB.PC00.LPC0.SIO1", "\\_SB.PC00.LPC0.SIO1.MUT0" },
+		{ "\\_SB.PC00.LPCB.SIO1", "\\_SB.PC00.LPCB.SIO1.MUT0" },
+	};
+	unsigned long long port;
+	acpi_handle scope;
+	unsigned int i;
+	int err;
+
+	if (!gigabyte || acpi_disabled)
+		return 0;
+
+	it87_acpi_sio_enabled = true;
+
+	/* The DSDT's PnP configuration methods use the base named SP1O. */
+	for (i = 0; i < ARRAY_SIZE(dsdt_sio); i++) {
+		err = it87_acpi_sio_interface(dsdt_sio[i].scope, &scope,
+					     "ENFG", "EXFG", "IOID");
+		if (err < 0)
+			return err;
+		if (!err)
+			continue;
+
+		if (ACPI_FAILURE(acpi_evaluate_integer(NULL, "\\SP1O", NULL, &port)) ||
+		    (port != REG_2E && port != REG_4E)) {
+			pr_err("Unable to resolve ACPI Super I/O configuration base SP1O\n");
+			err = it87_acpi_sio_discovery_error();
+			if (err)
+				return err;
+			continue;
+		}
+		err = it87_acpi_add_sio_mutex(port, scope, "MUT0", dsdt_sio[i].label);
+		if (err)
+			return err;
+	}
+
+	err = it87_acpi_sio_interface("\\GSA1", &scope, "SIOL", "SIOM", "SIOH");
+	if (err < 0)
+		return err;
+	if (err) {
+		err = it87_acpi_add_sio_mutex(REG_2E, scope, "SIOK", "\\GSA1.SIOK");
+		if (err)
+			return err;
+	}
+
+	err = it87_acpi_sio_interface("\\GSA1", &scope, "DBS5", "DBS6", "DBS0");
+	if (err < 0)
+		return err;
+	if (err) {
+		err = it87_acpi_add_sio_mutex(REG_2E, scope, "DBS3", "\\GSA1.DBS3");
+		if (err)
+			return err;
+	}
+
+	/*
+	 * Some Intel GSWApp tables contain a separate watchdog interface.
+	 * Its methods hold the root MUT0 before accessing Lock fields.
+	 */
+	err = it87_acpi_sio_interface("\\WMI0", &scope, "ENFG", "EXFG", "IOID");
+	if (err <= 0)
+		return err;
+
+	if (!it87_acpi_has_object(scope, "WDEN", ACPI_TYPE_METHOD)) {
+		pr_err("Unrecognized ACPI Super I/O interface in WMI0\n");
+		return it87_acpi_sio_discovery_error();
+	}
+
+	return it87_acpi_add_sio_mutex(REG_2E, NULL, "\\MUT0", "\\MUT0");
+}
+#else
+static inline bool it87_acpi_sio_managed(void)
+{
+	return false;
+}
+
+static inline int it87_acpi_sio_lock(int ioreg)
+{
+	return 0;
+}
+
+static inline void it87_acpi_sio_unlock(int ioreg)
+{
+}
+
+static inline int it87_acpi_sio_init(bool gigabyte)
+{
+	return 0;
+}
+#endif
+
+static inline int superio_claim(int ioreg)
+{
+	int err;
+
 	if (!request_muxed_region(ioreg, 2, DRVNAME))
 		return -EBUSY;
 
+	err = it87_acpi_sio_lock(ioreg);
+	if (err)
+		release_region(ioreg, 2);
+
+	return err;
+}
+
+static inline void superio_release(int ioreg)
+{
+	it87_acpi_sio_unlock(ioreg);
+	release_region(ioreg, 2);
+}
+
+static inline void __superio_exit(int ioreg)
+{
+	outb(0x02, ioreg);
+	outb(0x02, ioreg + 1);
+}
+
+static inline int superio_enter(int ioreg, bool noentry)
+{
+	int err = superio_claim(ioreg);
+
+	if (err)
+		return err;
 	if (!noentry)
 		__superio_enter(ioreg);
 	return 0;
@@ -222,11 +526,9 @@ static inline int superio_enter(int ioreg, bool noentry)
 
 static inline void superio_exit(int ioreg, bool noexit)
 {
-	if (!noexit) {
-		outb(0x02, ioreg);
-		outb(0x02, ioreg + 1);
-	}
-	release_region(ioreg, 2);
+	if (!noexit)
+		__superio_exit(ioreg);
+	superio_release(ioreg);
 }
 
 /* PCI Read Routine */
@@ -319,9 +621,6 @@ static inline int pci_reg_write(struct pci_dev *d, u16 off, u32 v)
 /* Force chip IDs to specified values. Should only be used for testing */
 static unsigned short force_id[2];
 static unsigned int force_id_cnt;
-
-/* ACPI resource conflicts are ignored if this parameter is set to 1 */
-static bool ignore_resource_conflict;
 
 /* Sets MMIO to true by default. Can be overridden by mmio=off */
 static bool mmio = true;
@@ -1075,6 +1374,8 @@ struct it87_data {
 
 	u8 smbus_bitmap;	/* !=0 if SMBus needs to be disabled */
 	u8 saved_bank;		/* saved bank register value */
+	bool use_acpi_global_lock;
+	u32 acpi_global_lock_handle;
 	u8 ec_special_config;	/* EC special config register restore value */
 	u8 sioaddr;		/* SIO port address */
 
@@ -1559,7 +1860,6 @@ static int gbw_siv_volt_count(u8 *count)
 /* Board specific settings from DMI matching */
 struct it87_dmi_data {
 	u8 skip_pwm;		/* pwm channels to skip for this board  */
-	bool skip_acpi_res;	/* ignore acpi failures on this board */
 };
 
 /* Global for results from DMI matching, if needed */
@@ -3005,41 +3305,137 @@ static void _it87_io_write(struct it87_data *data, u16 reg, u8 value)
 	outb_p(value, data->addr + IT87_DATA_REG_OFFSET);
 }
 
-static int smbus_disable(struct it87_data *data)
+/*
+ * Field/IndexField Lock rules in Gigabyte GSWApp use the ACPI Global
+ * Lock. Hold it over the complete HWM transaction, not individual port
+ * accesses (which would allow another user to change the bank/index).
+ */
+static int it87_acpi_global_lock(struct it87_data *data)
 {
-	int err;
+#ifdef CONFIG_ACPI
+	acpi_status status;
 
-	if (data->smbus_bitmap) {
-		err = superio_enter(data->sioaddr, has_noconf(data));
-		if (err)
-			return err;
-		superio_select(data->sioaddr, PME);
-		superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
-			     data->ec_special_config & ~data->smbus_bitmap);
-		superio_exit(data->sioaddr, has_noconf(data));
-		if (has_bank_sel(data) && !data->mmio)
-			data->saved_bank = _it87_io_read(data, IT87_REG_BANK);
+	if (data->use_acpi_global_lock) {
+		status = acpi_acquire_global_lock(IT87_ACPI_LOCK_TIMEOUT,
+						&data->acpi_global_lock_handle);
+		if (ACPI_FAILURE(status)) {
+			pr_warn_ratelimited("ACPI Global Lock acquisition failed: %s\n",
+					    acpi_format_exception(status));
+			return status == AE_TIME ? -ETIMEDOUT : -EIO;
+		}
 	}
+#endif
 	return 0;
 }
 
-static int smbus_enable(struct it87_data *data)
+static void it87_acpi_global_unlock(struct it87_data *data)
+{
+#ifdef CONFIG_ACPI
+	acpi_status status;
+
+	if (data->use_acpi_global_lock) {
+		status = acpi_release_global_lock(data->acpi_global_lock_handle);
+		if (ACPI_FAILURE(status))
+			pr_warn_ratelimited("ACPI Global Lock release failed: %s\n",
+					    acpi_format_exception(status));
+	}
+#endif
+}
+
+/*
+ * Do not release the configuration mutexes or reservation between
+ * disabling and restoring SMBus shadowing. A second configuration
+ * claim at the end of the transaction could fail and leave SMBus off.
+ * The Global Lock also requires this to preserve lock ordering.
+ */
+static bool it87_hold_sio_for_access(struct it87_data *data)
+{
+	return data->use_acpi_global_lock ||
+	       it87_acpi_sio_managed();
+}
+
+static int it87_smbus_config(struct it87_data *data, bool enable)
 {
 	int err;
 
-	if (data->smbus_bitmap) {
-		if (has_bank_sel(data) && !data->mmio)
-			_it87_io_write(data, IT87_REG_BANK, data->saved_bank);
+	if (!data->smbus_bitmap)
+		return 0;
+
+	if (it87_hold_sio_for_access(data)) {
+		if (!has_noconf(data))
+			__superio_enter(data->sioaddr);
+	} else {
 		err = superio_enter(data->sioaddr, has_noconf(data));
 		if (err)
 			return err;
-
-		superio_select(data->sioaddr, PME);
-		superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
-			     data->ec_special_config);
+	}
+	superio_select(data->sioaddr, PME);
+	superio_outb(data->sioaddr, IT87_SPECIAL_CFG_REG,
+		     enable ? data->ec_special_config :
+		     data->ec_special_config & ~data->smbus_bitmap);
+	if (it87_hold_sio_for_access(data)) {
+		if (!has_noconf(data))
+			__superio_exit(data->sioaddr);
+	} else {
 		superio_exit(data->sioaddr, has_noconf(data));
 	}
+
 	return 0;
+}
+
+/*
+ * The configuration port reservation (and any configuration AML mutexes)
+ * must precede the Global Lock. In particular, do not acquire a named
+ * AML mutex while holding the Global Lock: AML may take them in the
+ * opposite order. Claim everything before changing hardware state.
+ */
+static int it87_access_begin(struct it87_data *data)
+{
+	int err;
+
+	if (it87_hold_sio_for_access(data) && data->smbus_bitmap) {
+		err = superio_claim(data->sioaddr);
+		if (err)
+			return err;
+	}
+
+	err = it87_acpi_global_lock(data);
+	if (err)
+		goto release_sio;
+
+	err = it87_smbus_config(data, false);
+	if (err)
+		goto release_global;
+
+	if (data->smbus_bitmap && has_bank_sel(data) && !data->mmio)
+		data->saved_bank = _it87_io_read(data, IT87_REG_BANK);
+
+	return 0;
+
+release_global:
+	it87_acpi_global_unlock(data);
+release_sio:
+	if (it87_hold_sio_for_access(data) && data->smbus_bitmap)
+		superio_release(data->sioaddr);
+
+	return err;
+}
+
+static void it87_access_end(struct it87_data *data)
+{
+	int err;
+
+	if (data->smbus_bitmap && has_bank_sel(data) && !data->mmio)
+		_it87_io_write(data, IT87_REG_BANK, data->saved_bank);
+
+	err = it87_smbus_config(data, true);
+	if (err)
+		pr_warn_ratelimited("Failed to restore SMBus configuration: %d\n",
+				    err);
+
+	it87_acpi_global_unlock(data);
+	if (it87_hold_sio_for_access(data) && data->smbus_bitmap)
+		superio_release(data->sioaddr);
 }
 
 static u8 it87_io_set_bank(struct it87_data *data, u8 bank)
@@ -3758,7 +4154,7 @@ static int it87_lock(struct it87_data *data)
 	int err;
 
 	mutex_lock(&data->update_lock);
-	err = smbus_disable(data);
+	err = it87_access_begin(data);
 	if (err)
 		mutex_unlock(&data->update_lock);
 	return err;
@@ -3766,7 +4162,7 @@ static int it87_lock(struct it87_data *data)
 
 static void it87_unlock(struct it87_data *data)
 {
-	smbus_enable(data);
+	it87_access_end(data);
 	mutex_unlock(&data->update_lock);
 }
 
@@ -3810,7 +4206,7 @@ static struct it87_data *it87_update_device(struct device *dev)
 
 	if (time_after64(get_jiffies_64(), data->last_updated + HZ + HZ / 2) ||
 		         !data->valid) {
-		err = smbus_disable(data);
+		err = it87_access_begin(data);
 		if (err) {
 			ret = ERR_PTR(err);
 			goto unlock;
@@ -3924,7 +4320,7 @@ static struct it87_data *it87_update_device(struct device *dev)
 		}
 		data->last_updated = get_jiffies_64();
 		data->valid = true;
-		smbus_enable(data);
+		it87_access_end(data);
 	}
 unlock:
 	mutex_unlock(&data->update_lock);
@@ -7282,6 +7678,22 @@ static int it87_check_pwm(struct device *dev)
 	return 1;
 }
 
+/*
+ * Keep resource conflict handling and runtime locking in agreement.
+ * As in it87_init_regs(), a hybrid H2RAM MMIO backend also uses indexed
+ * HWM I/O, but native and bridge-backed MMIO-only backends do not.
+ */
+static bool it87_hwm_uses_global_lock(bool has_io, bool has_mmio,
+				     bool mmio_bridge, bool mmio_h2ram)
+{
+#ifdef CONFIG_ACPI
+	return gigabyte_dmi_valid && !acpi_disabled && has_io &&
+	       (!has_mmio || (!mmio_bridge && mmio_h2ram));
+#else
+	return false;
+#endif
+}
+
 static int it87_probe(struct platform_device *pdev)
 {
 	struct it87_data      *data;
@@ -7399,15 +7811,22 @@ static int it87_probe(struct platform_device *pdev)
 	/* Initialize register accessors (select IO vs MMIO backend) */
 	it87_init_regs(pdev);
 
-	/* Disable SMBus shadowing while probing sensor blocks */
-	err = smbus_disable(data);
+	data->use_acpi_global_lock = it87_hwm_uses_global_lock(res_io,
+							     data->mmio,
+							     data->mmio_bridge,
+							     data->mmio_h2ram);
+	if (data->use_acpi_global_lock)
+		dev_info(dev, "Using ACPI Global Lock for indexed HWM I/O\n");
+
+	/* Acquire HWM access while probing sensor blocks */
+	err = it87_access_begin(data);
 	if (err)
 		return err;
 
 	if ((data->read(data, IT87_REG_CONFIG) & 0x80) ||
        data->read(data, IT87_REG_CHIPID) != 0x90)
 	{
-		smbus_enable(data);
+		it87_access_end(data);
 		return -ENODEV;
 	}
 
@@ -7491,7 +7910,7 @@ static int it87_probe(struct platform_device *pdev)
 		data->has_fan |= (BIT(data->it57xx_fans) - 1)
 				 << IT87_H2RAM_BASE_FANS;
 
-	smbus_enable(data);
+	it87_access_end(data);
 
 	if (!sio_data->skip_vid)
 	{
@@ -7676,6 +8095,28 @@ static struct platform_driver it87_driver = {
 	.probe	= it87_probe,
 };
 
+static int __init it87_check_io_conflict(struct resource *res, bool global_lock)
+{
+	int err = acpi_check_resource_conflict(res);
+
+	if (!err)
+		return 0;
+
+	if (global_lock) {
+		pr_info("Allowing ACPI HWM I/O conflict for %pR with Global Lock\n",
+			res);
+		return 0;
+	}
+
+	if (ignore_resource_conflict) {
+		pr_warn("Ignoring ACPI resource conflict for %pR at user request\n",
+			res);
+		return 0;
+	}
+
+	return err;
+}
+
 static int __init it87_device_add(int index, unsigned short sio_address,
 				  phys_addr_t mmio_address,
 				  const struct it87_sio_data *sio_data)
@@ -7697,14 +8138,12 @@ static int __init it87_device_add(int index, unsigned short sio_address,
 		res[nres].end   = sio_address + IT87_EC_OFFSET + IT87_EC_EXTENT - 1;
 		res[nres].flags = IORESOURCE_IO;
 
-		err = acpi_check_resource_conflict(&res[nres]);
+		err = it87_check_io_conflict(&res[nres],
+				it87_hwm_uses_global_lock(true, mmio_address,
+							  sio_data->mmio_bridge,
+							  sio_data->mmio_h2ram));
 		if (err)
-		{
-			if (dmi_data && dmi_data->skip_acpi_res)
-				pr_info("Ignoring expected ACPI resource conflict\n");
-			else if (!ignore_resource_conflict)
-				return err;
-		}
+			return err;
 
 		nres++;
 
@@ -7719,14 +8158,10 @@ static int __init it87_device_add(int index, unsigned short sio_address,
 			io_ecio->end   = ECIO_CMD_STAT;
 			io_ecio->flags = IORESOURCE_IO;
 
-			err = acpi_check_resource_conflict(io_ecio);
+			/* ECIO mailbox locking by AML has not been established. */
+			err = it87_check_io_conflict(io_ecio, false);
 			if (err)
-			{
-				if (dmi_data && dmi_data->skip_acpi_res)
-					pr_info("Ignoring expected ACPI resource conflict for ECIO\n");
-				else if (!ignore_resource_conflict)
-					return err;
-			}
+				return err;
 
 			nres++;
 		}
@@ -7739,7 +8174,7 @@ static int __init it87_device_add(int index, unsigned short sio_address,
 		phys_addr_t end   = mmio_address + MMIO_HI_BOUND; /* 0x000–0x3FF */
 
 		/* H2RAM chips have an extra EC/HWM block mapped into the window
-	 * at base+0x900..base+0xCFF instead of base+0x000..base+0x3FF. */
+	     * at base+0x900..base+0xCFF instead of base+0x000..base+0x3FF. */
 		if (sio_data->mmio_h2ram)
 		{
 			start = mmio_address;
@@ -7810,159 +8245,15 @@ static struct it87_dmi_data nvidia_fn68pt = {
 	.skip_pwm = BIT(1),
 };
 
-/*
- * On some Gigabyte boards sensors are marked as ACPI regions but not
- * really handled by ACPI calls, as they return no data.
- * Most commonly this is seen on boards with multiple ITE chips.
- * In this case we just ignore the failure and continue on.
- * This is effectively the same as the use of either
- *     acpi_enforce_resources=lax (kernel)
- * or
- *     ignore_resource_conflict=1 (it87)
- * but set programatically.
- */
-static struct it87_dmi_data it87_acpi_ignore = {
-	.skip_acpi_res = true,
-};
-
-#define IT87_DMI_MATCH_VND(vendor, name, cb, data) \
-	{ \
-		.callback = cb, \
-		.matches = { \
-			DMI_EXACT_MATCH(DMI_BOARD_VENDOR, vendor), \
-			DMI_EXACT_MATCH(DMI_BOARD_NAME, name), \
-		}, \
-		.driver_data = data, \
-	}
-
-#define IT87_DMI_MATCH_GBT(name, cb, data) \
-	IT87_DMI_MATCH_VND("Gigabyte Technology Co., Ltd.", name, cb, data)
-
 static const struct dmi_system_id it87_dmi_table[] __initconst = {
-	IT87_DMI_MATCH_GBT("A320M-S2H V2-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E */
-	IT87_DMI_MATCH_GBT("AB350", it87_dmi_cb, NULL),
-		/* ? + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("AX370", it87_dmi_cb, NULL),
-		/* ? + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Q370M D3H GSM PLUS", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E */
-	IT87_DMI_MATCH_GBT("A520I AC", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("Z97X-Gaming G1", it87_dmi_cb, NULL),
-		/* ? + IT8790E */
-	IT87_DMI_MATCH_GBT("TRX40 DESIGNARE", it87_dmi_cb,
-			  &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("TRX40 AORUS XTREME", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Z390 AORUS ULTRA-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X399 DESIGNARE EX-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X399 AORUS Gaming 7", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8792E + H2RAM (7 fans) */
-	IT87_DMI_MATCH_GBT("X399 AORUS PRO-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("B450 AORUS PRO-CF", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Z490 AORUS ELITE AC", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("B550 AORUS PRO AC", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("B560I AORUS PRO AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ELITE", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ELITE WIFI", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570 AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS PRO", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS PRO WIFI", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ULTRA", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS XTREME", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 I AORUS PRO WIFI", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570S AERO G", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("B650M GAMING X AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("B660M DS3H DDR4", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("X670 AORUS ELITE AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("X670E AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87922E */
-	IT87_DMI_MATCH_GBT("H610M H DDR4", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("H610M S2H V2", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E */
-	IT87_DMI_MATCH_GBT("Z690 AORUS PRO DDR4", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z690 AORUS PRO", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z790 AORUS ELITE AX", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z790 AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("X870I AORUS PRO ICE", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 AORUS ELITE WIFI7", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT87952E + IT8696E */
-	IT87_DMI_MATCH_GBT("X870 AORUS ELITE WIFI7 ICE", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 GAMING WIFI6", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870E AORUS MASTER", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 EAGLE WIFI7", it87_dmi_cb,
-			   &it87_acpi_ignore),
-		/* IT8696E */
-	IT87_DMI_MATCH_VND("ASUSTeK COMPUTER INC.", "PRIME B350-PLUS",
-			   it87_dmi_cb, NULL),
-		/* IT8655E */
-	IT87_DMI_MATCH_VND("nVIDIA", "FN68PT", it87_dmi_cb, &nvidia_fn68pt),
+	{
+		.callback = it87_dmi_cb,
+		.matches = {
+			DMI_EXACT_MATCH(DMI_BOARD_VENDOR, "nVIDIA"),
+			DMI_EXACT_MATCH(DMI_BOARD_NAME, "FN68PT"),
+		},
+		.driver_data = &nvidia_fn68pt,
+	},
 	{ }
 };
 MODULE_DEVICE_TABLE(dmi, it87_dmi_table);
@@ -8004,6 +8295,12 @@ static int __init sm_it87_init(void)
 	if (err)
 		return err;
 
+	err = it87_acpi_sio_init(gigabyte_dmi_valid);
+	if (err) {
+		gigabyte_ids_exit();
+		return err;
+	}
+
 	err = platform_driver_register(&it87_driver);
 	if (err) {
 		gigabyte_ids_exit();
@@ -8019,6 +8316,9 @@ static int __init sm_it87_init(void)
 
 		err = it87_find(sioaddr[i], &isa_address[i], &mmio_address,
 						&sio_data, i);
+		/* Do not silently skip a chip if firmware locking failed. */
+		if (err == -EACCES || err == -ETIMEDOUT || err == -EIO)
+			goto exit_unregister;
 		if (err || isa_address[i]==0)
 			continue;
 
@@ -8134,7 +8434,7 @@ module_param_array(force_id, ushort, &force_id_cnt, 0);
 MODULE_PARM_DESC(force_id, "Override one or more detected device ID(s)");
 
 module_param(ignore_resource_conflict, bool, 0);
-MODULE_PARM_DESC(ignore_resource_conflict, "Ignore ACPI resource conflict");
+MODULE_PARM_DESC(ignore_resource_conflict, "Ignore ACPI resource conflicts and missing firmware mutexes");
 
 module_param(mmio, bool, 0);
 MODULE_PARM_DESC(mmio, "Controls MMIO feature, on by default, use mmio=off to disable");

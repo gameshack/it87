@@ -1,7 +1,9 @@
 // Do registers 0x22D and 0x22E of the IT8689E and IT8696E hold two more bits of each voltage?
 //
-//   volt-bits.exe [minutes]    default 30. Stops earlier when every voltage is settled. Ctrl+C stops it too
+//   volt-bits.exe [minutes]    default 30. Stops earlier when every voltage is settled. Ctrl+C or closing the window
+//                              stops it too. Writes volt-bits-<date>.txt and .csv next to the program
 //   volt-bits.exe FILE.csv     evaluates the file of an earlier run; doesn't touch the hardware
+//   volt-bits.exe simulate     runs the test on a made-up chip; doesn't touch the hardware
 //   volt-bits.exe self-test    checks the evaluation with made-up numbers; doesn't touch the hardware
 //
 // What it does on the chip: reads 0x20-0x28 in bank 0 and 0x2D/0x2E in bank 2, through LibreHardwareMonitor's own code
@@ -18,6 +20,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using LibreHardwareMonitor.Hardware;
 
@@ -35,18 +38,68 @@ if (args.Length > 0 && File.Exists(args[0]))                            // evalu
     return 0;
 }
 
-double minutes = args.Length > 0 && double.TryParse(args[0], System.Globalization.CultureInfo.InvariantCulture, out double given) ? Math.Clamp(given, 0.2, 240) : 30;
-var samples = new List<int[]>();                                       // per sample: 8 voltages before, 0x22D, 0x22E, 8 voltages after
-var computer = new Computer { IsMotherboardEnabled = true };
-computer.Open();
+bool simulate = args.Length > 0 && args[0] == "simulate";
+double minutes = args.Length > 0 && double.TryParse(args[^1], System.Globalization.CultureInfo.InvariantCulture, out double given) ? Math.Clamp(given, 0.1, 240) : 30;
+string result = Path.Combine(AppContext.BaseDirectory, $"volt-bits-{DateTime.Now:yyyyMMdd-HHmmss}");      // + .txt and .csv, written as the test goes on
+bool stop = false, closing = false;
+using var finished = new ManualResetEventSlim();
+void Close(PosixSignalContext c)                                        // the window is closed or Windows shuts down: 5 seconds are left
+{
+    c.Cancel = true;
+    (closing, stop) = (true, true);
+    finished.Wait(4500);
+}
+
+using PosixSignalRegistration closed = PosixSignalRegistration.Create(PosixSignal.SIGHUP, Close), shutdown = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Close);
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop = true; };
+Computer computer = simulate ? null : new Computer { IsMotherboardEnabled = true };
+int exit = 1;
 try
 {
-    IHardware chip = computer.Hardware.SelectMany(h => h.SubHardware).FirstOrDefault(h => h.Identifier.ToString().StartsWith("/lpc/it8689e", StringComparison.Ordinal) || h.Identifier.ToString().StartsWith("/lpc/it8696e", StringComparison.Ordinal));
+    if (simulate)
+    {
+        exit = Simulate();
+    }
+    else
+    {
+        computer.Open();
+        exit = Measure();
+    }
+}
+catch (Exception e)
+{
+    Say($"Stopped: {(e is TargetInvocationException t ? t.InnerException : e)?.Message}");
+}
+
+computer?.Close();
+finished.Set();
+if (!closing && !Console.IsInputRedirected)
+{
+    Console.Write($"Please send the files {Path.GetFileName(result)}.txt and .csv. Press Enter to close. ");
+    Console.ReadLine();
+}
+
+return exit;
+
+// To the window and the text file
+void Say(string line)
+{
+    Console.WriteLine(line);
+    File.AppendAllText(result + ".txt", line + Environment.NewLine);
+}
+
+int Measure()
+{
+    string[] known = { "/lpc/it8689e", "/lpc/it8696e" };
+    IHardware[] chips = computer.Hardware.SelectMany(h => h.SubHardware).ToArray();
+    IHardware chip = chips.FirstOrDefault(h => known.Any(k => h.Identifier.ToString().StartsWith(k, StringComparison.Ordinal)));
     object superIO = chip?.GetType().GetField("_superIO", Inst)?.GetValue(chip);
     (MethodInfo readByte, MethodInfo selectBank, MethodInfo wait, MethodInfo release) = superIO == null ? default : Library(superIO.GetType());
+    string board = computer.Hardware.FirstOrDefault()?.Name ?? "unknown board";
     if (readByte == null || selectBank == null || wait == null || release == null)
     {
-        Console.WriteLine(chip == null ? "No IT8689E or IT8696E found (administrator rights? PawnIO installed?). Nothing read." : "LibreHardwareMonitor's functions not found (another version?). Nothing read.");
+        Say($"{board}, chips found: {(chips.Length > 0 ? string.Join(", ", chips.Select(c => c.Name)) : "none")}");
+        Say(chip == null ? "No IT8689E or IT8696E found (administrator rights? PawnIO installed?). Nothing read." : "LibreHardwareMonitor's functions not found (another version?). Nothing read.");
         return 1;
     }
 
@@ -57,84 +110,104 @@ try
         return (bool)a[1] ? (byte)value : throw new IOException($"register 0x{register:X2} gave no answer");
     }
 
-    void Bank(int bank) => selectBank.Invoke(superIO, new object[] { (byte)bank });         // gives no answer; Sample checks the bank
-
     superIO.GetType().GetField("_bankCount", Inst)?.SetValue(superIO, 4);       // older versions know the banks of the IT8689E only
     foreach (ISensor s in chip.Sensors.Where(s => s.SensorType == SensorType.Voltage))
         if (Array.IndexOf(inputs, 0x20 + s.Index) is >= 0 and int n)
             names[n] = s.Name;
+    return Test($"{board}, {chip.Name}", Read, bank => selectBank.Invoke(superIO, new object[] { (byte)bank }),
+                () => (bool)wait.Invoke(null, new object[] { 200 }), () => release.Invoke(null, null));
+}
 
-    Console.WriteLine($"{computer.Hardware.First().Name}, {chip.Name}: reading for up to {minutes} min.");
+// A made-up chip that renews its voltages at every sample
+int Simulate()
+{
+    var random = new Random(1);
+    var registers = new int[0x100];
+    int bank = 0, d = 0, e = 0;
+    double time = 0;
+    void Renew()
+    {
+        (time, d, e) = (time + 0.1, 0, 0);
+        for (int i = 0; i < 8; i++)
+        {
+            int ten = (int)(300 + 40 * i + 6 * Math.Sin(time + i) + random.NextDouble() * 2);
+            registers[inputs[i]] = ten >> 2;
+            if (i < 4) d |= (ten & 3) << 2 * i; else e |= (ten & 3) << 2 * (i - 4);
+        }
+    }
+
+    return Test("made-up board, made-up chip", r => r == 0x06 ? bank << 5 : bank == 0 ? registers[r] : r == 0x2D ? d : e, b => bank = b, () => { Renew(); return true; }, () => { });
+}
+
+int Test(string what, Func<int, int> read, Action<int> selectBank, Func<bool> take, Action release)
+{
+    Say($"{what}: reading for up to {minutes} min.");
     Console.WriteLine("Please use the PC meanwhile. The voltages have to move a little: play a game or run a memory test for a while,");
-    Console.WriteLine("then leave the PC idle for a while.");
+    Console.WriteLine("then leave the PC idle for a while. To stop earlier, press Ctrl+C or close the window: the result is kept.");
     Console.WriteLine();
-    bool stop = false;
-    Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop = true; };
+    var samples = new List<int[]>();                                    // per sample: 8 voltages before, 0x22D, 0x22E, 8 voltages after
     var inBank2 = new System.Diagnostics.Stopwatch();
-    int disturbed = 0;
-    DateTime start = DateTime.Now, end = start.AddMinutes(minutes);
-    int busy = 0;
-    DateTime next = start.AddSeconds(5);
-    while (DateTime.Now < end && !stop)
+    int disturbed = 0, failed = 0, failedInARow = 0, busy = 0;
+    DateTime end = DateTime.Now.AddMinutes(minutes), next = DateTime.Now.AddSeconds(5);
+    using (var file = new StreamWriter(result + ".csv"))
     {
-        if ((bool)wait.Invoke(null, new object[] { 200 }))
+        file.WriteLine(string.Join(",", inputs.Select(i => $"{i:X2}").Concat(new[] { "22D", "22E" }).Concat(inputs.Select(i => $"{i:X2} again"))));
+        while (DateTime.Now < end && !stop)
         {
-            try
+            if (take())
             {
-                int[] sample = Sample(Read, Bank, inBank2);
-                if (sample != null)
-                    samples.Add(sample);
-                else
-                    disturbed++;
+                try
+                {
+                    int[] sample = Sample(read, selectBank, inBank2);
+                    failedInARow = 0;
+                    if (sample != null)
+                    {
+                        samples.Add(sample);
+                        file.WriteLine(string.Join(",", sample));
+                    }
+                    else
+                    {
+                        disturbed++;
+                    }
+                }
+                catch (IOException) when (failedInARow < 20)
+                {
+                    failed++;
+                    failedInARow++;
+                }
+                finally
+                {
+                    release();
+                }
             }
-            finally
+            else
             {
-                release.Invoke(null, null);
+                busy++;
             }
-        }
-        else
-        {
-            busy++;
-        }
 
-        if (DateTime.Now >= next)
-        {
-            List<int[]> readings = Readings(samples);
-            string[] open = Open(readings).Select(i => names[i]).ToArray();
-            string line = $"{Math.Max(0, (end - DateTime.Now).TotalMinutes):F0} min left, {readings.Count} readings, settled: {8 - open.Length} of 8{(open.Length is > 0 and < 8 ? $", open: {string.Join(", ", open)}" : "")}";
-            Console.Write("\r" + (line.Length > 118 ? line[..118] : line).PadRight(118));
-            next = DateTime.Now.AddSeconds(5);
-            if (open.Length == 0)
-                break;
-        }
+            if (DateTime.Now >= next)
+            {
+                file.Flush();
+                List<int[]> readings = Readings(samples);
+                string[] open = Open(readings).Select(i => names[i]).ToArray();
+                string line = $"{Math.Max(0, (end - DateTime.Now).TotalMinutes):F0} min left, {readings.Count} readings, settled: {8 - open.Length} of 8{(open.Length is > 0 and < 8 ? $", open: {string.Join(", ", open)}" : "")}";
+                Console.Write("\r" + (line.Length > 118 ? line[..118] : line).PadRight(118));
+                next = DateTime.Now.AddSeconds(5);
+                if (open.Length == 0)
+                    break;
+            }
 
-        Thread.Sleep(250);
+            for (int i = 0; i < 5 && !stop; i++)
+                Thread.Sleep(50);
+        }
     }
 
-    Console.WriteLine(busy > 0 ? $"\n{busy} times another program held the lock (normal with FanControl)." : "");
+    Console.WriteLine();
     int all = samples.Count + disturbed;
-    Console.WriteLine($"Bank 2 was selected for about {(all > 0 ? inBank2.Elapsed.TotalMilliseconds / all : 0):F2} ms per sample. Samples left out because the BIOS changed the bank: {disturbed}.");
-    string file = Path.Combine(AppContext.BaseDirectory, $"volt-bits-{start:yyyyMMdd-HHmmss}.csv");
-    File.WriteAllLines(file, samples.Select(s => string.Join(",", s)).Prepend(string.Join(",", inputs.Select(i => $"{i:X2}").Concat(new[] { "22D", "22E" }).Concat(inputs.Select(i => $"{i:X2} again")))));
-    Report(samples, Console.WriteLine);
-    Console.WriteLine($"Chip: {chip.Name}. All samples: {file}");
+    Say($"Bank 2 was selected for about {(all > 0 ? inBank2.Elapsed.TotalMilliseconds / all : 0):F2} ms per sample. Left out: {disturbed} samples because the BIOS changed the bank, {failed} because a read failed, {busy} because another program held the lock.");
+    Report(samples, Say);
+    return 0;
 }
-catch (Exception e)
-{
-    Console.WriteLine($"\nStopped: {(e is TargetInvocationException t ? t.InnerException : e)?.Message}");
-    return 1;
-}
-finally
-{
-    computer.Close();
-    if (!Console.IsInputRedirected)
-    {
-        Console.Write("Press Enter to close. ");
-        Console.ReadLine();
-    }
-}
-
-return 0;
 
 // LibreHardwareMonitor's functions: read a register, select a bank, take and release the lock. Null: not as expected
 (MethodInfo Read, MethodInfo Bank, MethodInfo Wait, MethodInfo Release) Library(Type chip)

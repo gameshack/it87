@@ -16,6 +16,7 @@ import csv
 import glob
 import math
 import os
+import signal
 import sys
 import time
 
@@ -87,6 +88,10 @@ def report(readings, inputs):
     return shown
 
 
+def stop(*_):
+    raise KeyboardInterrupt
+
+
 def main(argv):
     if len(argv) > 2 and argv[1] == "--csv":
         with open(argv[2], encoding="ascii", newline="") as f:
@@ -109,6 +114,13 @@ def main(argv):
         pass
     print(f"{board}, {chip}: reading {', '.join(f'in{n}' for n in inputs)} for up to {minutes:g} min. Ctrl+C stops.")
     readings, end = [], time.time() + 60 * minutes
+    name = time.strftime(f"volt-bits-{chip}-%Y%m%d-%H%M%S.csv")
+    signal.signal(signal.SIGTERM, stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, stop)          # the terminal is closed
+    file = open(name, "w", encoding="ascii", newline="", buffering=1)       # written as the test goes on
+    table = csv.writer(file)
+    table.writerow([f"in{n}" for n in inputs])
     try:
         while time.time() < end:
             raw = [read(path, n) for n in inputs]
@@ -119,6 +131,7 @@ def main(argv):
                 row = [v // step[n] for v, n in zip(raw, inputs)]
                 if not readings or readings[-1] != row:
                     readings.append(row)
+                    table.writerow(row)
             if len(readings) > 20 and all(v % 4 == 0 for r in readings for v in r):
                 print("\nAll values are steps of 12 mV: this driver doesn't have the change.")
                 return 1
@@ -130,12 +143,11 @@ def main(argv):
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
+    finally:
+        file.close()
     print()
     if not readings:
         return 1
-    name = time.strftime(f"volt-bits-{chip}-%Y%m%d-%H%M%S.csv")
-    with open(name, "w", encoding="ascii", newline="") as f:
-        csv.writer(f).writerows([[f"in{n}" for n in inputs]] + readings)
     report(readings, inputs)
     print(f"Readings: {os.path.abspath(name)}")
     return 0

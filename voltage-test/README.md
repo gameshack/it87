@@ -4,9 +4,9 @@ These chips measure voltages in steps of 3 mV, but monitoring programs show step
 
 One of the two versions is enough. If you use Linux, that one is better, because it also tests the changed driver.
 
-- **Time:** up to 30 minutes. It stops earlier when all voltages are settled.
+- **Time:** up to 30 minutes. It stops earlier when all voltages are settled. You can also stop it yourself with Ctrl+C or by closing the window; the result is kept.
 - **Meanwhile:** play a game or run a memory test for about 10 minutes, then leave the PC idle. The voltages have to move a little.
-- **What to send back:** the text that the program prints, and the file `volt-bits-….csv`. The file has only voltage readings in it. The text also has the name of the board.
+- **What to send back:** the file `volt-bits-….csv`, and the text that the program prints (on Windows it is also saved as `volt-bits-….txt`). The first file has only voltage readings in it. The text also has the name of the board.
 
 ## Linux
 Build the driver from this branch. This doesn't install it:
@@ -39,7 +39,7 @@ sudo modprobe it87
 
 ## Windows
 1. You need [PawnIO](https://pawnio.eu/). If FanControl or LibreHardwareMonitor works on your PC, you have it already. You also need the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
-2. Unpack [volt-bits-windows.zip](volt-bits-windows.zip) and start `volt-bits.exe`. It asks for administrator rights, because it reads the chip directly.
+2. Unpack [volt-bits-windows.zip](volt-bits-windows.zip) and start `volt-bits.exe`. It asks for administrator rights, because it reads the chip directly. It saves the result next to the program.
 
 **What it does on the chip:**
 

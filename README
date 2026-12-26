@@ -96,7 +96,10 @@ Module Parameters
 
   On Gigabyte motherboards, conflicts on indexed HWM I/O are automatically
   allowed when the driver uses the ACPI Global Lock. This applies at any
-  firmware-assigned HWM I/O address. The separate ECIO mailbox is still
+  firmware-assigned HWM I/O address. The exception is firmware that uses
+  these ports without the Global Lock (NoLock in the GSWApp table, on some
+  Z370, X299, H310, B365, B360 and P310 boards): there the conflict still
+  prevents the driver from loading. The separate ECIO mailbox is still
   subject to normal ACPI resource enforcement, as are I/O conflicts on
   other motherboards unless this option is set.
 
@@ -181,8 +184,9 @@ still prevent access.
 
 The motherboard-specific ACPI resource conflict whitelist has been
 removed. With ACPI enabled, indexed HWM I/O conflicts on Gigabyte boards
-are handled automatically. ECIO conflicts and conflicts on other boards
-remain subject to normal ACPI resource enforcement.
+are handled automatically, unless the firmware uses the ports without the
+Global Lock. ECIO conflicts and conflicts on other boards remain subject
+to normal ACPI resource enforcement.
 
 This allows it87 and gigabyte_wmi to coexist when their indexed HWM
 accesses use the same ACPI locks. Non-cooperating AML and SMM accesses

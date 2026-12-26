@@ -8099,6 +8099,50 @@ static struct platform_driver it87_driver = {
 	.probe	= it87_probe,
 };
 
+#ifdef CONFIG_ACPI
+#define AML_EXT_OP		0x5b
+#define AML_FIELD_OP		0x81
+#define AML_FIELD_LOCK		BIT(4)
+
+/*
+ * The AML interpreter only takes the Global Lock for the HWM ports if the
+ * Field on SIO1 in the GSWApp table says so. ACPICA has no call to get that
+ * rule, so read it from the table: Field, PkgLength (1-4 bytes), name, flags.
+ */
+static bool __init it87_acpi_hwm_nolock(void)
+{
+	struct acpi_table_header *table;
+	const u8 *aml, *end;
+	bool nolock = false;
+	u32 i;
+
+	for (i = 1; ACPI_SUCCESS(acpi_get_table(ACPI_SIG_SSDT, i, &table)); i++) {
+		if (!memcmp(table->oem_table_id, "GSWApp", 6)) {
+			aml = (const u8 *)(table + 1);
+			end = (const u8 *)table + table->length;
+			for (; aml + 11 <= end; aml++) {
+				const u8 *name;
+
+				if (aml[0] != AML_EXT_OP || aml[1] != AML_FIELD_OP)
+					continue;
+				name = aml + 3 + (aml[2] >> 6);
+				if (!memcmp(name, "SIO1", 4) &&
+				    !(name[4] & AML_FIELD_LOCK))
+					nolock = true;
+			}
+		}
+		acpi_put_table(table);
+	}
+
+	return nolock;
+}
+#else
+static inline bool it87_acpi_hwm_nolock(void)
+{
+	return false;
+}
+#endif
+
 static int __init it87_check_io_conflict(struct resource *res, bool global_lock)
 {
 	int err = acpi_check_resource_conflict(res);
@@ -8106,7 +8150,9 @@ static int __init it87_check_io_conflict(struct resource *res, bool global_lock)
 	if (!err)
 		return 0;
 
-	if (global_lock) {
+	if (global_lock && it87_acpi_hwm_nolock()) {
+		pr_warn("ACPI uses %pR without the Global Lock\n", res);
+	} else if (global_lock) {
 		pr_info("Allowing ACPI HWM I/O conflict for %pR with Global Lock\n",
 			res);
 		return 0;

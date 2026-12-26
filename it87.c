@@ -1380,6 +1380,7 @@ static bool gigabyte_noise_siv_supported(u32 siv)
 		case 0xa108090a:
 		case 0xa208090a:
 		case 0xa308090a:
+		case 0xa408090a:
 		case 0xa0080908:
 		case 0xa3080908:
 			return true;

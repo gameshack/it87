@@ -216,7 +216,7 @@ static inline void superio_select(int ioreg, int ldn)
 /*
  * Gigabyte AML may use several independent mutexes for the same Super I/O
  * configuration ports. These paths describe firmware interfaces, not
- * motherboard models. The DSDT MUT0 uses the SP1O configuration base;
+ * motherboard models. The DSDT MUT0 uses the SP1O or SP2O configuration base;
  * GSWApp SIOK/DBS3 and the GAWD watchdog use the 0x2e configuration pair.
  */
 #define IT87_MAX_SIO_MUTEXES	8
@@ -393,13 +393,16 @@ static int __init it87_acpi_sio_init(bool gigabyte)
 {
 	static const struct {
 		acpi_string scope;
+		acpi_string base;
 		const char *label;
 	} dsdt_sio[] = {
-		{ "\\_SB.PCI0.SBRG.SIO1", "\\_SB.PCI0.SBRG.SIO1.MUT0" },
-		{ "\\_SB.PCI0.LPCB.SIO1", "\\_SB.PCI0.LPCB.SIO1.MUT0" },
-		{ "\\_SB.PCI0.LPC0.SIO1", "\\_SB.PCI0.LPC0.SIO1.MUT0" },
-		{ "\\_SB.PC00.LPC0.SIO1", "\\_SB.PC00.LPC0.SIO1.MUT0" },
-		{ "\\_SB.PC00.LPCB.SIO1", "\\_SB.PC00.LPCB.SIO1.MUT0" },
+		{ "\\_SB.PCI0.SBRG.SIO1", "\\SP1O", "\\_SB.PCI0.SBRG.SIO1.MUT0" },
+		{ "\\_SB.PCI0.LPCB.SIO1", "\\SP1O", "\\_SB.PCI0.LPCB.SIO1.MUT0" },
+		{ "\\_SB.PCI0.LPC0.SIO1", "\\SP1O", "\\_SB.PCI0.LPC0.SIO1.MUT0" },
+		{ "\\_SB.PC00.LPC0.SIO1", "\\SP1O", "\\_SB.PC00.LPC0.SIO1.MUT0" },
+		{ "\\_SB.PC00.LPCB.SIO1", "\\SP1O", "\\_SB.PC00.LPCB.SIO1.MUT0" },
+		/* Second device for 0x4e, e.g. B360N WIFI */
+		{ "\\_SB.PCI0.LPCB.SIO2", "\\SP2O", "\\_SB.PCI0.LPCB.SIO2.MUT0" },
 	};
 	unsigned long long port;
 	acpi_handle scope;
@@ -411,7 +414,7 @@ static int __init it87_acpi_sio_init(bool gigabyte)
 
 	it87_acpi_sio_enabled = true;
 
-	/* The DSDT's PnP configuration methods use the base named SP1O. */
+	/* The DSDT's PnP configuration methods use the base named SP1O or SP2O. */
 	for (i = 0; i < ARRAY_SIZE(dsdt_sio); i++) {
 		err = it87_acpi_sio_interface(dsdt_sio[i].scope, &scope,
 					     "ENFG", "EXFG", "IOID");
@@ -420,9 +423,10 @@ static int __init it87_acpi_sio_init(bool gigabyte)
 		if (!err)
 			continue;
 
-		if (ACPI_FAILURE(acpi_evaluate_integer(NULL, "\\SP1O", NULL, &port)) ||
+		if (ACPI_FAILURE(acpi_evaluate_integer(NULL, dsdt_sio[i].base, NULL, &port)) ||
 		    (port != REG_2E && port != REG_4E)) {
-			pr_err("Unable to resolve ACPI Super I/O configuration base SP1O\n");
+			pr_err("Unable to resolve ACPI Super I/O configuration base %s\n",
+			       dsdt_sio[i].base);
 			err = it87_acpi_sio_discovery_error();
 			if (err)
 				return err;

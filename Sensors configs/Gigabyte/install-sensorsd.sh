@@ -7,26 +7,31 @@ DEST_DIR="/etc/sensors.d"
 VENDOR="auto"
 X299_VARIANT="auto"
 SIV_ID=""
+BOARD=""
 UNINSTALL=0
 HWMON_ROOT=${HWMON_ROOT:-/sys/class/hwmon}
+DMI_ROOT=${DMI_ROOT:-/sys/class/dmi/id}
 
 usage() {
     cat <<'USAGE'
 Usage:
   install-sensorsd.sh [--dest DIR] [--vendor auto|amd|intel]
-                      [--siv-id HEXID]
+                      [--siv-id HEXID | --board NAME]
                       [--x299-variant auto|kabylakex|skylakex]
   install-sensorsd.sh --uninstall [--dest DIR]
 
 Installs only the sensor mappings for the currently detected Gigabyte SIV ID.
 The active SIV ID is normally read from the raw-ID suffix on the it87 hwmon
-name, for example: it8689_a0040507.
+name, for example: it8689_a0040507. Older boards have no SIV ID; for them the
+mapping is looked up by the DMI board name.
 
 Options:
   --dest DIR            sensors.d destination (default: /etc/sensors.d)
   --vendor VALUE        auto, amd, or intel (default: auto)
   --siv-id HEXID        override automatic SIV detection; accepts 0x12345678
                         or 12345678
+  --board NAME          use the mapping of a board without a SIV ID; NAME is
+                        its DMI board name, for example: B150-HD3-CF
   --x299-variant VALUE  auto, kabylakex, or skylakex. Required only when an
                         X299 SIV has processor-dependent mappings.
   --uninstall           remove the installed Gigabyte it87 sensors.d file
@@ -48,6 +53,11 @@ while [ "$#" -gt 0 ]; do
         --siv-id)
             [ "$#" -ge 2 ] || { echo "--siv-id requires a value" >&2; exit 2; }
             SIV_ID=$(printf '%s' "$2" | sed 's/^0[xX]//' | tr '[:upper:]' '[:lower:]')
+            shift 2
+            ;;
+        --board)
+            [ "$#" -ge 2 ] || { echo "--board requires a value" >&2; exit 2; }
+            BOARD=$2
             shift 2
             ;;
         --x299-variant)
@@ -92,7 +102,14 @@ case "$X299_VARIANT" in
     *) echo "--x299-variant must be auto, kabylakex, or skylakex" >&2; exit 2 ;;
 esac
 
-if [ -n "$SIV_ID" ]; then
+if [ -n "$SIV_ID" ] && [ -n "$BOARD" ]; then
+    echo "--siv-id and --board can't be used together." >&2
+    exit 2
+fi
+
+if [ -n "$BOARD" ]; then
+    :
+elif [ -n "$SIV_ID" ]; then
     case "$SIV_ID" in
         *[!0-9a-f]*|'') echo "Invalid --siv-id: expected exactly 8 hexadecimal digits" >&2; exit 2 ;;
     esac
@@ -114,9 +131,18 @@ else
     ID_COUNT=$(printf '%s\n' "$ACTIVE_IDS" | awk 'NF { n++ } END { print n + 0 }')
     case "$ID_COUNT" in
         0)
-            echo "No raw-ID-suffixed it87 hwmon device was found under $HWMON_ROOT." >&2
-            echo "Load the it87 module with the SIV-name patch, or use --siv-id." >&2
-            exit 1
+            # Boards without a SIV ID are looked up by their DMI board name.
+            DMI_VENDOR=$(cat "$DMI_ROOT/board_vendor" 2>/dev/null || true)
+            DMI_BOARD=$(cat "$DMI_ROOT/board_name" 2>/dev/null || true)
+            if [ "$DMI_VENDOR" = "Gigabyte Technology Co., Ltd." ] &&
+                grep -Fqx "#   $DMI_BOARD" "$CATALOG_DIR/gigabyte-it87-no-siv.conf" 2>/dev/null; then
+                BOARD=$DMI_BOARD
+            else
+                echo "No raw-ID-suffixed it87 hwmon device was found under $HWMON_ROOT," >&2
+                echo "and there is no mapping for the board name \"$DMI_BOARD\"." >&2
+                echo "Load the it87 module with the SIV-name patch, or use --siv-id." >&2
+                exit 1
+            fi
             ;;
         1)
             SIV_ID=$(printf '%s\n' "$ACTIVE_IDS" | awk 'NF { print; exit }')
@@ -130,7 +156,9 @@ else
     esac
 fi
 
-if [ "$VENDOR" = auto ]; then
+if [ -n "$BOARD" ]; then
+    VENDOR="none"
+elif [ "$VENDOR" = auto ]; then
     CPU_VENDOR=$(awk -F: '/^[[:space:]]*vendor_id[[:space:]]*:/ {
         gsub(/[[:space:]]/, "", $2); print $2; exit
     }' /proc/cpuinfo 2>/dev/null || true)
@@ -155,6 +183,9 @@ for id in $X299_IDS; do
 done
 
 case "$VENDOR:$IS_X299" in
+    none:*)
+        CATALOG="$CATALOG_DIR/gigabyte-it87-no-siv.conf"
+        ;;
     amd:*)
         CATALOG="$CATALOG_DIR/gigabyte-it87-amd.conf"
         ;;
@@ -179,6 +210,31 @@ esac
 TMP=$(mktemp "${TMPDIR:-/tmp}/gigabyte-it87.XXXXXX")
 trap 'rm -f "$TMP"' EXIT HUP INT TERM
 
+if [ -n "$BOARD" ]; then
+# Extract every stanza that lists this board, and narrow its motherboard
+# comments to that board.
+BOARD_LINE="#   $BOARD" awk '
+BEGIN {
+    RS = ""
+    wanted = ENVIRON["BOARD_LINE"]
+}
+
+{
+    nlines = split($0, line, "\n")
+    found = 0
+    for (i = 1; i <= nlines; i++)
+        if (line[i] == wanted)
+            found = 1
+    if (!found)
+        next
+
+    for (i = 1; i <= nlines; i++)
+        if (line[i] !~ /^#   / || line[i] == wanted)
+            print line[i]
+    print ""
+}
+' "$CATALOG" > "$TMP"
+else
 # Extract every stanza that contains the active SIV, but narrow deduplicated
 # chip statements and motherboard comments to that SIV only. This preserves
 # all Super-I/O instances belonging to the current board without installing
@@ -245,10 +301,21 @@ function pattern_siv(pattern, a, n, tail) {
     print ""
 }
 ' "$CATALOG" > "$TMP"
+fi
+
+if [ -n "$BOARD" ]; then
+    MAPPING="$BOARD"
+else
+    MAPPING="SIV 0x$SIV_ID"
+fi
 
 CHIP_COUNT=$(grep -c '^chip ' "$TMP" || true)
 if [ "$CHIP_COUNT" -eq 0 ]; then
-    echo "No $VENDOR mapping was found for SIV 0x$SIV_ID." >&2
+    if [ -n "$BOARD" ]; then
+        echo "No mapping was found for the board $BOARD." >&2
+    else
+        echo "No $VENDOR mapping was found for SIV 0x$SIV_ID." >&2
+    fi
     exit 4
 fi
 
@@ -261,6 +328,7 @@ INSTALL_TMP="$DEST_DIR/.gigabyte-it87.conf.$$"
         intel:1:kabylakex) echo "# Gigabyte it87 sensor mappings — Intel X299 Kabylake-X" ;;
         intel:1:skylakex)  echo "# Gigabyte it87 sensor mappings — Intel X299 Skylake-X" ;;
         amd:*)              echo "# Gigabyte it87 sensor mappings — AMD" ;;
+        none:*)             echo "# Gigabyte it87 sensor mappings — board without a SIV ID" ;;
         *)                  echo "# Gigabyte it87 sensor mappings — Intel" ;;
     esac
     echo
@@ -271,4 +339,4 @@ mv -f "$INSTALL_TMP" "$OUTPUT"
 trap - EXIT HUP INT TERM
 rm -f "$TMP"
 
-echo "Installed SIV 0x$SIV_ID mappings to $OUTPUT ($CHIP_COUNT chip stanza(s))."
+echo "Installed $MAPPING mappings to $OUTPUT ($CHIP_COUNT chip stanza(s))."

@@ -57,6 +57,20 @@ or:
 sudo ./install-sensorsd.sh --vendor intel --siv-id 70050607
 ```
 
+## Boards without a SIV ID
+
+Older boards (100 series, X99, X79) don't report a SIV ID. Their hwmon name has no
+suffix, for example `it8628`. The installer then looks up the DMI board name in
+`configs/gigabyte-it87-no-siv.conf`. No option is needed.
+
+To select a board by hand, use its name from that file:
+
+```bash
+sudo ./install-sensorsd.sh --board "B150-HD3-CF"
+```
+
+The running system shows the name in `/sys/class/dmi/id/board_name`.
+
 ## Intel X299
 
 Some Intel X299 SIV IDs have processor-dependent voltage mappings. For those
@@ -111,6 +125,9 @@ successfully.
 --siv-id HEXID
     Override automatic SIV detection. Accepts 12345678 or 0x12345678.
 
+--board NAME
+    Use the mapping of a board without a SIV ID. NAME is its DMI board name.
+
 --x299-variant auto|kabylakex|skylakex
     Select the processor-dependent X299 mapping when required.
 
@@ -127,3 +144,6 @@ Only `chip` stanzas matching the active SIV ID are written to the installed
 configuration. If a catalog stanza is shared by several SIV IDs, its installed
 copy is narrowed to the current SIV ID. Multi-Super-I/O motherboards retain all
 matching stanzas belonging to that same SIV ID.
+
+For boards without a SIV ID, only the `chip` stanzas that list the board's name
+are written.

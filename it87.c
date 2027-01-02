@@ -1885,6 +1885,7 @@ static int gbw_siv_volt_count(u8 *count)
 /* Board specific settings from DMI matching */
 struct it87_dmi_data {
 	u8 skip_pwm;		/* pwm channels to skip for this board  */
+	u8 keep_fan;		/* fans to keep, whatever the pin setup says */
 	u16 unused_hwm_port;	/* audited unused HWM index/data pair */
 };
 
@@ -7671,8 +7672,10 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 		pr_info("Beeping is supported\n");
 
 	/* Set values based on DMI matches */
-	if (dmi_data)
+	if (dmi_data) {
 		sio_data->skip_pwm |= dmi_data->skip_pwm;
+		sio_data->skip_fan &= ~dmi_data->keep_fan;
+	}
 
 	/* SMBus shadowing only needs to be disabled for indexed HWM I/O. */
 	if (config->smbus_bitmap && !base) {
@@ -9010,7 +9013,33 @@ static struct it87_dmi_data it87_unused_hwm = {
 		.driver_data = &it87_unused_hwm, \
 	}
 
+/*
+ * The pin registers of these boards say that fan2, fan3, fan4 and fan6 are
+ * not connected, but the BIOS shows the speeds of all four: three chassis
+ * or radiator fans and the water pump. On a CROSSHAIR VI HERO fan2, fan3
+ * and fan4 were tested and follow their pwm channels.
+ */
+static struct it87_dmi_data asus_crosshair_it8665 = {
+	.keep_fan = BIT(1) | BIT(2) | BIT(3) | BIT(5),
+};
+
+#define IT87_DMI_ASUS_CROSSHAIR(name) \
+	{ \
+		.callback = it87_dmi_cb, \
+		.matches = { \
+			DMI_EXACT_MATCH(DMI_BOARD_VENDOR, \
+					"ASUSTeK COMPUTER INC."), \
+			DMI_EXACT_MATCH(DMI_BOARD_NAME, name), \
+		}, \
+		.driver_data = &asus_crosshair_it8665, \
+	}
+
 static const struct dmi_system_id it87_dmi_table[] __initconst = {
+	IT87_DMI_ASUS_CROSSHAIR("CROSSHAIR VI HERO"),
+	IT87_DMI_ASUS_CROSSHAIR("ROG CROSSHAIR VI EXTREME"),
+	IT87_DMI_ASUS_CROSSHAIR("ROG CROSSHAIR VI HERO (WI-FI AC)"),
+	IT87_DMI_ASUS_CROSSHAIR("ROG CROSSHAIR VII HERO"),
+	IT87_DMI_ASUS_CROSSHAIR("ROG CROSSHAIR VII HERO (WI-FI)"),
 	IT87_DMI_UNUSED_HWM_REGION("X299 AORUS Gaming 3 Pro-CF"),
 	IT87_DMI_UNUSED_HWM_REGION("X299 AORUS Gaming 3-CF"),
 	IT87_DMI_UNUSED_HWM_REGION("X299 AORUS Gaming 7"),
